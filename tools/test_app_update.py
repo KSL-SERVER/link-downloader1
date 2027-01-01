@@ -44,7 +44,8 @@ NOTES = '''一段开头的话。
 def release(body=NOTES, version='9.9.9', digest='sha256:' + 'ab' * 32):
     def asset(name, size):
         return {'name': name, 'size': size, 'browser_download_url': f'https://example.invalid/{name}', 'digest': digest}
-    return {'html_url': 'https://example.invalid/release', 'published_at': '2026-11-10T08:00:00Z', 'body': body,
+    return {'tag_name': 'v' + version, 'html_url': 'https://example.invalid/release',
+            'published_at': '2026-11-10T08:00:00Z', 'body': body,
             'assets': [asset(f'LinkDownloader-{version}-windows.zip', 200), asset(f'LinkDownloader-{version}-windows-setup.exe', 100),
                        asset('LinkDownloader-2.1.1-android.apk', 50), asset('notes.txt', 1)]}
 
@@ -874,9 +875,10 @@ class CheckSource(unittest.TestCase):
         self.assertEqual(opener.calls, [app_update._CNB_MANIFEST])
         self.assertEqual(rel['version'], '9.9.9')
         self.assertEqual(rel['digest'], 'ab' * 32)
-        self.assertEqual(rel['download'], app_update._CNB_DOWNLOAD + 'LinkDownloader-9.9.9-windows-setup.exe')
+        base = f'https://cnb.cool/{app_update.CNB_REPO}/-/releases/download/v9.9.9/'
+        self.assertEqual(rel['download'], base + 'LinkDownloader-9.9.9-windows-setup.exe')
         self.assertEqual(rel['mirror'], rel['download'])
-        self.assertEqual(rel['mirror_zip'], app_update._CNB_DOWNLOAD + 'LinkDownloader-9.9.9-windows.zip')
+        self.assertEqual(rel['mirror_zip'], base + 'LinkDownloader-9.9.9-windows.zip')
 
     def test_broken_manifest_falls_back_to_github(self):
         opener = _FakeOpener({app_update._CNB_MANIFEST: b'{bad json', app_update._API: json.dumps(release()).encode()})
@@ -897,6 +899,16 @@ class CheckSource(unittest.TestCase):
         with mock.patch.object(app_update, '_opener', return_value=opener):
             self.assertIsNone(app_update.check('windows', '9.9.9'))
         self.assertEqual(opener.calls, [app_update._CNB_MANIFEST])
+
+    def test_invalid_manifest_tag_falls_back_to_github(self):
+        bad = release()
+        bad['tag_name'] = '../../evil'
+        opener = _FakeOpener({app_update._CNB_MANIFEST: json.dumps(bad).encode(),
+                              app_update._API: json.dumps(release()).encode()})
+        with mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(opener.calls, [app_update._CNB_MANIFEST, app_update._API])
+        self.assertEqual(rel['download'], 'https://example.invalid/LinkDownloader-9.9.9-windows-setup.exe')
 
 
 if __name__ == '__main__':
