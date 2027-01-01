@@ -866,8 +866,21 @@ class _FakeOpener:
         return io.BytesIO(value)
 
 
+class _FlakyOpener(_FakeOpener):
+    def __init__(self, responses, transient=1):
+        super().__init__(responses)
+        self.transient = transient
+
+    def open(self, req, timeout=None):
+        response = super().open(req, timeout=timeout)
+        if self.transient:
+            self.transient -= 1
+            raise urllib.error.URLError('handshake timed out')
+        return response
+
+
 class CheckSource(unittest.TestCase):
-    def test_cnb_manifest_is_preferred_and_points_downloads_to_cnb(self):
+    def test_cnb_manifest_is_preferred_and_points_mirror_to_cnb(self):
         data = json.dumps(release()).encode()
         opener = _FakeOpener({app_update._CNB_MANIFEST: data, app_update._API: data})
         with mock.patch.object(app_update, '_opener', return_value=opener):
@@ -876,9 +889,17 @@ class CheckSource(unittest.TestCase):
         self.assertEqual(rel['version'], '9.9.9')
         self.assertEqual(rel['digest'], 'ab' * 32)
         base = f'https://cnb.cool/{app_update.CNB_REPO}/-/releases/download/v9.9.9/'
-        self.assertEqual(rel['download'], base + 'LinkDownloader-9.9.9-windows-setup.exe')
-        self.assertEqual(rel['mirror'], rel['download'])
+        self.assertEqual(rel['download'], 'https://example.invalid/LinkDownloader-9.9.9-windows-setup.exe')
+        self.assertEqual(rel['mirror'], base + 'LinkDownloader-9.9.9-windows-setup.exe')
         self.assertEqual(rel['mirror_zip'], base + 'LinkDownloader-9.9.9-windows.zip')
+
+    def test_transient_manifest_timeout_retries_without_github(self):
+        data = json.dumps(release()).encode()
+        opener = _FlakyOpener({app_update._CNB_MANIFEST: data, app_update._API: b'{bad json'})
+        with mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(opener.calls, [app_update._CNB_MANIFEST, app_update._CNB_MANIFEST])
+        self.assertEqual(rel['version'], '9.9.9')
 
     def test_broken_manifest_falls_back_to_github(self):
         opener = _FakeOpener({app_update._CNB_MANIFEST: b'{bad json', app_update._API: json.dumps(release()).encode()})
@@ -892,7 +913,7 @@ class CheckSource(unittest.TestCase):
         opener = _FakeOpener({app_update._API: json.dumps(release()).encode()})
         with mock.patch.object(app_update, '_opener', return_value=opener):
             self.assertEqual(app_update.check('windows', '2.4.1')['version'], '9.9.9')
-        self.assertEqual(opener.calls, [app_update._CNB_MANIFEST, app_update._API])
+        self.assertEqual(opener.calls, [app_update._CNB_MANIFEST, app_update._CNB_MANIFEST, app_update._API])
 
     def test_manifest_without_newer_version_does_not_need_github(self):
         opener = _FakeOpener({app_update._CNB_MANIFEST: json.dumps(release()).encode(), app_update._API: b'{bad json'})

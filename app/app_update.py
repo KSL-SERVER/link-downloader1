@@ -154,20 +154,27 @@ def check(platform, current=APP_VERSION, timeout=10, proxy=''):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。
 
     先读 CNB 镜像仓 main 分支的 release.json（大陆可直连，清单里带 GitHub 给出的 SHA-256）；
-    清单拿不到或格式坏了就回退 GitHub API。下载地址和镜像地址都指向 CNB 上游同名 tag 下核对过的同一份文件。"""
+    清单拿不到或格式坏了就回退 GitHub API。主下载地址仍是 GitHub 上游原版，
+    mirror/mirror_zip 指向 CNB 上游同名 tag 下核对过的同一份文件（大陆点「用镜像下载」即可）。"""
     opener = _opener(proxy)
     try:
         req = urllib.request.Request(_CNB_MANIFEST, headers={'User-Agent': 'LinkDownloader-update-check'})
-        with opener.open(req, timeout=min(timeout, 5)) as r:
-            data = json.load(r)
+        # CNB 偶发 TLS 握手超时，清单很小，重试一次比直接退回大陆打不开的 GitHub 强
+        for attempt in range(2):
+            try:
+                with opener.open(req, timeout=min(timeout, 8)) as r:
+                    data = json.load(r)
+                break
+            except OSError:
+                if attempt:
+                    raise
         rel = parse_release(data, platform, current)
         if rel is not None:
             tag = data.get('tag_name') or ''
             if not re.fullmatch(r'v\d+\.\d+\.\d+(?:[.+-][A-Za-z0-9.-]+)?', tag):
                 raise ValueError('invalid manifest tag')
             base = f'https://cnb.cool/{CNB_REPO}/-/releases/download/{quote(tag, safe="")}/'
-            rel['download'] = base + quote(rel['name'], safe='')
-            rel['mirror'] = rel['download']
+            rel['mirror'] = base + quote(rel['name'], safe='')
             zip_name = f'LinkDownloader-{rel["version"]}-windows.zip'
             rel['mirror_zip'] = (
                 base + quote(zip_name, safe='')
