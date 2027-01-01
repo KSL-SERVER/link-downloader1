@@ -26,6 +26,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 from . import APP_VERSION, fsutil
 from . import version_key as _norm
@@ -35,6 +36,10 @@ RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
 # 下载镜像：发布正式版时 GitHub 会自动把安装包同步过去（.github/workflows/r2-release.yml），文件名一样。
 # 只有完整的文件地址能打开；刚发布的几分钟里可能还没有新版本
 MIRROR = 'https://dl.moyerzhang.com/'
+# CNB 镜像仓：每小时从 GitHub 同步正式版安装包与 release.json，公开附件免登录可下载
+CNB_REPO = 'SDCOM_Mirror/link-downloader-mirror'
+_CNB_DOWNLOAD = f'https://cnb.cool/{CNB_REPO}/-/releases/download/latest/'
+_CNB_MANIFEST = _CNB_DOWNLOAD + 'release.json'
 _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 
 _ASSET = {
@@ -147,10 +152,32 @@ def _opener(proxy=''):
 
 
 def check(platform, current=APP_VERSION, timeout=10, proxy=''):
-    """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
+    """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。
+
+    先读 CNB 镜像的 release.json（大陆可直连，清单里带 GitHub 给出的 SHA-256）；
+    清单拿不到或格式坏了就回退 GitHub API。下载地址和镜像地址都指向 CNB 上核对过的同一份文件。"""
+    opener = _opener(proxy)
+    try:
+        req = urllib.request.Request(_CNB_MANIFEST, headers={'User-Agent': 'LinkDownloader-update-check'})
+        with opener.open(req, timeout=min(timeout, 5)) as r:
+            data = json.load(r)
+        rel = parse_release(data, platform, current)
+        if rel is not None:
+            rel['download'] = _CNB_DOWNLOAD + quote(rel['name'], safe='')
+            rel['mirror'] = rel['download']
+            zip_name = f'LinkDownloader-{rel["version"]}-windows.zip'
+            rel['mirror_zip'] = (
+                _CNB_DOWNLOAD + quote(zip_name, safe='')
+                if platform == 'windows' and any(a.get('name') == zip_name for a in data.get('assets') or [])
+                else ''
+            )
+            return rel
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass                                # CNB 暂时不可达或清单损坏：退回 GitHub
     req = urllib.request.Request(_API, headers={'User-Agent': 'LinkDownloader-update-check',
                                                 'Accept': 'application/vnd.github+json'})
-    with _opener(proxy).open(req, timeout=timeout) as r:
+    with opener.open(req, timeout=timeout) as r:
         data = json.load(r)
     return parse_release(data, platform, current)
 
