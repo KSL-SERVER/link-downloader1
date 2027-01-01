@@ -26,6 +26,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from . import APP_VERSION, fsutil
 from . import version_key as _norm
@@ -35,6 +36,10 @@ RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
 # 下载镜像：发布正式版时 GitHub 会自动把安装包同步过去（.github/workflows/r2-release.yml），文件名一样。
 # 只有完整的文件地址能打开；刚发布的几分钟里可能还没有新版本
 MIRROR = 'https://dl.moyerzhang.com/'
+# 可选的版本清单镜像：与 GitHub Release API 同结构（含 assets[].digest），可附带 mirrors 映射
+# （文件名 → 镜像地址）。由分发方在构建或运行时注入，留空则完全沿用 GitHub API。
+# 清单即使来自第三方，安装包仍按其中 GitHub 给出的 SHA-256 校验，不会执行未核对的文件。
+MANIFEST_URL = os.environ.get('LD_UPDATE_MANIFEST', '').strip()
 _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 
 _ASSET = {
@@ -146,11 +151,50 @@ def _opener(proxy=''):
     return urllib.request.build_opener()
 
 
+def _mirror_url(value):
+    """清单里的镜像地址只接受 http(s) 绝对地址，避免被塞进本地路径或相对地址。"""
+    if not isinstance(value, str):
+        return ''
+    parts = urlsplit(value)
+    return value if parts.scheme in ('http', 'https') and parts.netloc else ''
+
+
 def check(platform, current=APP_VERSION, timeout=10, proxy=''):
-    """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
+    """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。
+
+    配置了 MANIFEST_URL 时先读这份与 GitHub Release API 同结构的清单（可带 mirrors 映射），
+    拿不到或格式坏了再回退 GitHub API；主下载地址仍是 GitHub 上游原版，镜像地址取自 mirrors。"""
+    opener = _opener(proxy)
+    if MANIFEST_URL:
+        try:
+            req = urllib.request.Request(MANIFEST_URL, headers={'User-Agent': 'LinkDownloader-update-check'})
+            # 清单主机偶发 TLS 握手超时，重试一次比直接退回 GitHub 强
+            for attempt in range(2):
+                try:
+                    with opener.open(req, timeout=min(timeout, 8)) as r:
+                        data = json.load(r)
+                    break
+                except OSError:
+                    if attempt:
+                        raise
+            rel = parse_release(data, platform, current)
+            if rel is not None:
+                mirrors = data.get('mirrors')
+                if isinstance(mirrors, dict):
+                    mirror = _mirror_url(mirrors.get(rel['name']))
+                    if mirror:
+                        rel['mirror'] = mirror
+                    zip_name = f'LinkDownloader-{rel["version"]}-windows.zip'
+                    zip_mirror = _mirror_url(mirrors.get(zip_name))
+                    if platform == 'windows' and zip_mirror:
+                        rel['mirror_zip'] = zip_mirror
+                return rel
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass                                # 清单暂时不可达或格式损坏：退回 GitHub
     req = urllib.request.Request(_API, headers={'User-Agent': 'LinkDownloader-update-check',
                                                 'Accept': 'application/vnd.github+json'})
-    with _opener(proxy).open(req, timeout=timeout) as r:
+    with opener.open(req, timeout=timeout) as r:
         data = json.load(r)
     return parse_release(data, platform, current)
 

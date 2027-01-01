@@ -3,6 +3,7 @@
 运行：.venv\\Scripts\\python.exe tools\\test_app_update.py
 """
 import hashlib
+import io
 import http.server
 import json
 import os
@@ -846,6 +847,105 @@ class InstallHere(unittest.TestCase):
             self.installer.launch(self.launcher, self.digest)
         fallback.assert_not_called()
         self.spawn.assert_called_once()
+
+
+class _FakeOpener:
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def open(self, req, timeout=None):
+        url = req.full_url if hasattr(req, 'full_url') else req
+        self.calls.append(url)
+        value = self.responses.get(url)
+        if value is None:
+            raise urllib.error.URLError('not found')
+        if isinstance(value, Exception):
+            raise value
+        return io.BytesIO(value)
+
+
+class _FlakyOpener(_FakeOpener):
+    def __init__(self, responses, transient=1):
+        super().__init__(responses)
+        self.transient = transient
+
+    def open(self, req, timeout=None):
+        response = super().open(req, timeout=timeout)
+        if self.transient:
+            self.transient -= 1
+            raise urllib.error.URLError('handshake timed out')
+        return response
+
+
+class CheckSource(unittest.TestCase):
+    MANIFEST = 'https://mirror.invalid/release.json'
+
+    def test_manifest_disabled_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual('', app_update.MANIFEST_URL)
+        opener = _FakeOpener({app_update._API: json.dumps(release()).encode()})
+        with mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(opener.calls, [app_update._API])
+        self.assertEqual(rel['version'], '9.9.9')
+
+    def test_manifest_is_preferred_and_uses_mirrors_map(self):
+        data = release()
+        data['mirrors'] = {
+            'LinkDownloader-9.9.9-windows-setup.exe': 'https://mirror.invalid/LinkDownloader-9.9.9-windows-setup.exe',
+            'LinkDownloader-9.9.9-windows.zip': 'https://mirror.invalid/LinkDownloader-9.9.9-windows.zip',
+        }
+        opener = _FakeOpener({self.MANIFEST: json.dumps(data).encode(), app_update._API: b'{bad json'})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(opener.calls, [self.MANIFEST])
+        self.assertEqual(rel['version'], '9.9.9')
+        self.assertEqual(rel['digest'], 'ab' * 32)
+        self.assertEqual(rel['download'], 'https://example.invalid/LinkDownloader-9.9.9-windows-setup.exe')
+        self.assertEqual(rel['mirror'], 'https://mirror.invalid/LinkDownloader-9.9.9-windows-setup.exe')
+        self.assertEqual(rel['mirror_zip'], 'https://mirror.invalid/LinkDownloader-9.9.9-windows.zip')
+
+    def test_untrusted_mirror_url_is_ignored(self):
+        data = release()
+        data['mirrors'] = {'LinkDownloader-9.9.9-windows-setup.exe': 'file:///etc/passwd'}
+        opener = _FakeOpener({self.MANIFEST: json.dumps(data).encode()})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(rel['mirror'], app_update.MIRROR + 'LinkDownloader-9.9.9-windows-setup.exe')
+
+    def test_transient_manifest_timeout_retries_without_github(self):
+        opener = _FlakyOpener({self.MANIFEST: json.dumps(release()).encode(), app_update._API: b'{bad json'})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('windows', '2.4.1')
+        self.assertEqual(opener.calls, [self.MANIFEST, self.MANIFEST])
+        self.assertEqual(rel['version'], '9.9.9')
+
+    def test_broken_manifest_falls_back_to_github(self):
+        opener = _FakeOpener({self.MANIFEST: b'{bad json', app_update._API: json.dumps(release()).encode()})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            rel = app_update.check('android', '2.0.0')
+        self.assertEqual(opener.calls, [self.MANIFEST, app_update._API])
+        self.assertEqual(rel['version'], '2.1.1')
+        self.assertEqual(rel['download'], 'https://example.invalid/LinkDownloader-2.1.1-android.apk')
+
+    def test_unreachable_manifest_falls_back_to_github(self):
+        opener = _FakeOpener({app_update._API: json.dumps(release()).encode()})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            self.assertEqual(app_update.check('windows', '2.4.1')['version'], '9.9.9')
+        self.assertEqual(opener.calls, [self.MANIFEST, self.MANIFEST, app_update._API])
+
+    def test_manifest_without_newer_version_does_not_need_github(self):
+        opener = _FakeOpener({self.MANIFEST: json.dumps(release()).encode(), app_update._API: b'{bad json'})
+        with mock.patch.object(app_update, 'MANIFEST_URL', self.MANIFEST), \
+                mock.patch.object(app_update, '_opener', return_value=opener):
+            self.assertIsNone(app_update.check('windows', '9.9.9'))
+        self.assertEqual(opener.calls, [self.MANIFEST])
 
 
 if __name__ == '__main__':
